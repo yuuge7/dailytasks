@@ -6,58 +6,121 @@ import android.appwidget.AppWidgetManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
+import android.util.Log;
 import com.example.dailyfocus.R;
 import com.example.dailyfocus.data.AppDatabase;
+import com.example.dailyfocus.data.BackupData;
 import com.example.dailyfocus.data.StreakFreeze;
 import com.example.dailyfocus.data.Subtask;
 import com.example.dailyfocus.data.Task;
 import com.example.dailyfocus.data.TaskHistory;
+import com.example.dailyfocus.data.TaskRepository;
 import com.example.dailyfocus.receiver.NotificationReceiver;
 import com.example.dailyfocus.widget.TaskWidgetProvider;
+import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
 
 /**
  * Singura sursă de adevăr pentru resetări, completări și streak-uri.
  * Toate metodele care ating baza de date trebuie apelate de pe un thread de background
  * (vezi TaskRepository).
+ *
+ * Ecranele, widget-ul și notificările țin copii ale task-urilor care pot fi vechi. De aceea
+ * orice modificare primește doar CE vrea utilizatorul, recitește rândul din DB, închide
+ * perioadele expirate și abia apoi scrie — totul într-o tranzacție. Metodele întorc rândul
+ * proaspăt, sau null dacă task-ul a fost șters între timp.
  */
 public class TaskHelper {
+
+    private static final String TAG = "TaskHelper";
+
+    /** Toleranță peste care un moment "din viitor" înseamnă ceas dat înapoi, nu fus schimbat. */
+    private static final long FUTURE_TOLERANCE_MS = 2 * Periods.DAY_MS;
+
+    private interface Mutation {
+        void apply(Task task, long now);
+    }
+
+    /** Recitește task-ul, îl aduce la zi, aplică modificarea și reprogramează reminderul. */
+    private static Task mutate(Context context, int taskId, Mutation mutation) {
+        DayKeyZone.sync(context);
+        AppDatabase db = AppDatabase.getInstance(context);
+        long now = System.currentTimeMillis();
+        Task result = db.runInTransaction((Callable<Task>) () -> {
+            Task task = db.taskDao().getTaskById(taskId);
+            if (task == null) return null;
+            rollOver(db, task, now);
+            mutation.apply(task, now);
+            db.taskDao().update(task);
+            return task;
+        });
+        if (result != null) scheduleTaskNotification(context, result);
+        return result;
+    }
+
+    /** Rândul curent din DB, cu perioadele expirate deja închise. */
+    public static Task loadCurrent(Context context, int taskId) {
+        return mutate(context, taskId, (task, now) -> { });
+    }
+
+    public static boolean checkAndResetTasks(Context context) {
+        return checkAndResetTasks(context, false);
+    }
 
     /**
      * Verifică și resetează task-urile expirate. Întoarce true dacă s-a schimbat ceva.
      * Reprogramează notificările task-urilor resetate.
+     *
+     * @param notifyUnlocked anunță task-urile cooldown redevenite disponibile. Notificarea
+     *        se dă aici, nu în alarma ei: oricare verificare ajunge prima resetează task-ul
+     *        și anulează alarma, iar anunțul s-ar pierde.
      */
-    public static boolean checkAndResetTasks(Context context) {
+    public static boolean checkAndResetTasks(Context context, boolean notifyUnlocked) {
+        DayKeyZone.sync(context);
         AppDatabase db = AppDatabase.getInstance(context);
-        List<Task> tasks = db.taskDao().getAllTasks();
         long now = System.currentTimeMillis();
-        boolean anyChanged = false;
 
-        for (Task task : tasks) {
-            boolean changed = false;
-
-            if (task.isDaily) {
-                changed = rollDailyPeriod(db, task, now);
-            } else if (task.isCooldown24h) {
-                long unlockTime = task.lastCompletionTimestamp + ((long) task.cooldownHours * 60 * 60 * 1000L);
-                if (task.isCompleted && now >= unlockTime) {
-                    task.isCompleted = false;
-                    resetSubtasks(task);
-                    changed = true;
+        List<Task> changed = db.runInTransaction((Callable<List<Task>>) () -> {
+            List<Task> updated = new ArrayList<>();
+            for (Task task : db.taskDao().getAllTasks()) {
+                if (rollOver(db, task, now)) {
+                    db.taskDao().update(task);
+                    updated.add(task);
                 }
             }
+            return updated;
+        });
 
-            if (changed) {
-                db.taskDao().update(task);
-                scheduleTaskNotification(context, task);
-                anyChanged = true;
+        for (Task task : changed) {
+            scheduleTaskNotification(context, task);
+            if (notifyUnlocked && task.isCooldown24h && task.hasReminder) {
+                NotificationReceiver.showCooldownReady(context, task);
             }
         }
-        return anyChanged;
+        return !changed.isEmpty();
+    }
+
+    private static boolean rollOver(AppDatabase db, Task task, long now) {
+        if (task.isDaily) return rollDailyPeriod(db, task, now);
+        if (task.isCooldown24h && task.isCompleted
+                && (now >= cooldownEnd(task) || task.lastCompletionTimestamp > now + FUTURE_TOLERANCE_MS)) {
+            task.isCompleted = false;
+            resetSubtasks(task);
+            return true;
+        }
+        return false;
+    }
+
+    /** Momentul în care un task cooldown completat redevine disponibil. */
+    public static long cooldownEnd(Task task) {
+        return task.lastCompletionTimestamp + task.cooldownHours * 60L * 60L * 1000L;
     }
 
     private static void resetSubtasks(Task task) {
@@ -80,15 +143,20 @@ public class TaskHelper {
         Periods.ensurePeriodStart(task, now);
         boolean changed = !hadPeriodStart;
 
+        if (task.periodStart > now + FUTURE_TOLERANCE_MS) {
+            // Ceasul a fost o vreme în viitor: altfel task-ul ar rămâne blocat până atunci
+            alignToSchedule(db, task, now);
+            changed = true;
+        }
+
         long next = Periods.nextPeriodStart(task, task.periodStart);
         while (now >= next) {
             boolean completedInClosingPeriod = task.isCompleted;
-            if (task.isCompleted) {
-                task.isCompleted = false;
-                resetSubtasks(task);
-            }
-            if (!completedInClosingPeriod) {
-                long closingDay = Periods.dayKey(task.periodStart);
+            task.isCompleted = false;
+            // Și bifele parțiale: o perioadă nouă pornește cu toți pașii nefăcuți
+            resetSubtasks(task);
+            long closingDay = Periods.dayKey(task.periodStart);
+            if (!completedInClosingPeriod && db.taskDao().countHistory(task.id, closingDay) == 0) {
                 // Îngheţul acoperă doar perioade încă deschise când a fost activat,
                 // ca să nu salveze retroactiv zile deja pierdute.
                 if (task.isFrozen && next > task.frozenSince) {
@@ -111,32 +179,29 @@ public class TaskHelper {
      * Îngheață / dezgheață seria unui task zilnic. Cât timp e îngheţat, zilele ratate
      * nu rup lanțul și reminderele sunt oprite; bifările cresc seria ca de obicei.
      */
-    public static void setFrozen(Context context, Task task, boolean frozen) {
+    public static Task setFrozen(Context context, Task seen, boolean frozen) {
         AppDatabase db = AppDatabase.getInstance(context);
-        long now = System.currentTimeMillis();
-
-        // Închidem perioadele expirate cu starea de ÎNAINTE de schimbare: înghețarea nu
-        // salvează retroactiv zile deja pierdute, iar dezghețarea nu pierde zilele
+        // mutate() închide perioadele expirate cu starea de ÎNAINTE de schimbare: înghețarea
+        // nu salvează retroactiv zile deja pierdute, iar dezghețarea nu pierde zilele
         // acoperite cât timp îngheţul era activ.
-        if (task.isDaily) rollDailyPeriod(db, task, now);
+        return mutate(context, seen.id, (task, now) -> {
+            if (!task.isDaily || task.isFrozen == frozen) return;
 
-        // Dezghețarea nu retrage protecția perioadei în care s-a activat îngheţul:
-        // altfel un îngheţ pornit și oprit în aceeași zi n-ar salva nimic, iar ziua
-        // s-ar pierde la următoarea închidere de perioadă.
-        // Condiția periodStart <= frozenSince distinge cele două cazuri:
-        //  - îngheţ pornit în perioada curentă  -> ziua a fost protejată intenționat;
-        //  - perioadă începută deja sub îngheţ  -> dezghețarea înseamnă "reiau azi",
-        //    deci ziua se bifează normal, fără zi gratis.
-        if (!frozen && task.isDaily && task.isFrozen && !task.isCompleted
-                && task.frozenSince > 0 && task.periodStart <= task.frozenSince) {
-            db.taskDao().insertFreeze(new StreakFreeze(task.id, Periods.dayKey(task.periodStart)));
-        }
+            // Dezghețarea nu retrage protecția perioadei în care s-a activat îngheţul:
+            // altfel un îngheţ pornit și oprit în aceeași zi n-ar salva nimic, iar ziua
+            // s-ar pierde la următoarea închidere de perioadă.
+            // Condiția periodStart <= frozenSince distinge cele două cazuri:
+            //  - îngheţ pornit în perioada curentă  -> ziua a fost protejată intenționat;
+            //  - perioadă începută deja sub îngheţ  -> dezghețarea înseamnă "reiau azi",
+            //    deci ziua se bifează normal, fără zi gratis.
+            if (!frozen && !task.isCompleted
+                    && task.frozenSince > 0 && task.periodStart <= task.frozenSince) {
+                db.taskDao().insertFreeze(new StreakFreeze(task.id, Periods.dayKey(task.periodStart)));
+            }
 
-        task.isFrozen = frozen;
-        task.frozenSince = frozen ? now : 0;
-
-        db.taskDao().update(task);
-        scheduleTaskNotification(context, task);
+            task.isFrozen = frozen;
+            task.frozenSince = frozen ? now : 0;
+        });
     }
 
     /**
@@ -147,42 +212,94 @@ public class TaskHelper {
      *
      * @param alsoResetBest true = recordul all-time repornește și el de la seria nouă.
      */
-    public static void resetStreak(Context context, Task task, boolean alsoResetBest) {
+    public static Task resetStreak(Context context, Task seen, boolean alsoResetBest) {
         AppDatabase db = AppDatabase.getInstance(context);
-        long now = System.currentTimeMillis();
+        return mutate(context, seen.id, (task, now) -> {
+            task.streakResetAt = Periods.dayKey(task.isDaily ? task.periodStart : now);
 
-        if (task.isDaily) {
-            rollDailyPeriod(db, task, now);
-            Periods.ensurePeriodStart(task, now);
-            task.streakResetAt = Periods.dayKey(task.periodStart);
-        } else {
-            task.streakResetAt = Periods.dayKey(now);
-        }
+            // Înghețurile de dinainte de reset nu mai pot lega nimic
+            db.taskDao().deleteFreezesBefore(task.id, task.streakResetAt);
 
-        // Înghețurile de dinainte de reset nu mai pot lega nimic
-        db.taskDao().deleteFreezesBefore(task.id, task.streakResetAt);
+            int previousBest = task.bestStreak;
+            applyStreaksFromHistory(db, task, now);
+            if (alsoResetBest) task.bestStreak = task.currentStreak;
+            else task.bestStreak = Math.max(previousBest, task.bestStreak);
+        });
+    }
 
-        int[] streaks = recomputeStreaks(task,
-                db.taskDao().getHistoryForTask(task.id),
-                db.taskDao().getFreezesForTask(task.id), now);
-        task.currentStreak = streaks[0];
-        task.bestStreak = alsoResetBest ? streaks[1] : Math.max(task.bestStreak, streaks[1]);
-
-        db.taskDao().update(task);
-        scheduleTaskNotification(context, task);
+    /**
+     * Restaurează streak-ul: marchează ziua care a rupt lanțul ca fiind completată, apoi
+     * recalculează seria din istoric, deci revine întreagă, nu doar +1.
+     */
+    public static Task restoreStreak(Context context, Task seen) {
+        AppDatabase db = AppDatabase.getInstance(context);
+        return mutate(context, seen.id, (task, now) -> {
+            long missingDay = restorableDayKey(task,
+                    db.taskDao().getHistoryForTask(task.id),
+                    db.taskDao().getFreezesForTask(task.id), now);
+            if (missingDay == 0) return; // lanțul e deja întreg
+            db.taskDao().insertHistory(new TaskHistory(task.id, task.title, missingDay));
+            applyStreaksFromHistory(db, task, now);
+        });
     }
 
     /**
      * Marchează task-ul ca terminat. Incrementează streak-ul o singură dată per perioadă
      * (indexul unic pe istoric garantează asta chiar și la bifare-debifare repetată).
      */
-    public static void completeTask(Context context, Task task) {
+    public static Task completeTask(Context context, Task seen) {
+        return setCompleted(context, seen.id, true);
+    }
+
+    /**
+     * Debifează task-ul. Decrementează streak-ul doar dacă exista o completare
+     * înregistrată pentru perioada curentă (altfel debifarea după un reset ar fura un streak).
+     */
+    public static Task uncompleteTask(Context context, Task seen) {
+        return setCompleted(context, seen.id, false);
+    }
+
+    /** Inversează starea pe care o VEDE utilizatorul, nu pe cea la care a ajuns între timp DB-ul. */
+    public static Task toggleTask(Context context, Task seen) {
+        return setCompleted(context, seen.id, !seen.isCompleted);
+    }
+
+    private static Task setCompleted(Context context, int taskId, boolean completed) {
         AppDatabase db = AppDatabase.getInstance(context);
-        long now = System.currentTimeMillis();
+        Task result = mutate(context, taskId, (task, now) -> {
+            if (task.isCompleted == completed) return;
+            if (completed) {
+                markCompleted(db, task, now);
+            } else {
+                markUncompleted(db, task);
+                resetSubtasks(task);
+            }
+        });
+        if (completed) NotificationReceiver.dismiss(context, taskId);
+        return result;
+    }
 
-        // Aliniem perioada înainte de a înregistra completarea
-        if (task.isDaily) rollDailyPeriod(db, task, now);
+    /**
+     * Bifează / debifează un singur subtask. Ultimul bifat completează task-ul; debifarea
+     * unuia redeschide task-ul fără să le piardă pe celelalte.
+     */
+    public static Task setSubtaskCompleted(Context context, int taskId, int index, boolean completed) {
+        AppDatabase db = AppDatabase.getInstance(context);
+        Task result = mutate(context, taskId, (task, now) -> {
+            if (task.subtasks == null || index < 0 || index >= task.subtasks.size()) return;
+            task.subtasks.get(index).isCompleted = completed;
 
+            boolean allDone = true;
+            for (Subtask s : task.subtasks) allDone &= s.isCompleted;
+
+            if (allDone && !task.isCompleted) markCompleted(db, task, now);
+            else if (!allDone && task.isCompleted) markUncompleted(db, task);
+        });
+        if (result != null && result.isCompleted) NotificationReceiver.dismiss(context, taskId);
+        return result;
+    }
+
+    private static void markCompleted(AppDatabase db, Task task, long now) {
         task.isCompleted = true;
         task.lastCompletionTimestamp = now;
         if (task.subtasks != null) {
@@ -192,45 +309,158 @@ public class TaskHelper {
         if (task.isDaily || task.isCooldown24h) {
             long key = Periods.historyKey(task, now);
             long rowId = db.taskDao().insertHistory(new TaskHistory(task.id, task.title, key));
+            task.lastCompletionKey = task.isDaily ? 0 : key;
+            task.sameDayRepeat = !task.isDaily && rowId == -1;
+            task.previousBestStreak = null;
             if (rowId != -1) {
                 // Perioada nu era încă înregistrată -> streak crește
+                task.previousBestStreak = task.bestStreak;
                 task.currentStreak++;
                 if (task.currentStreak > task.bestStreak) task.bestStreak = task.currentStreak;
             }
         }
+    }
 
-        db.taskDao().update(task);
+    private static void markUncompleted(AppDatabase db, Task task) {
+        if (task.isDaily || (task.isCooldown24h && !task.sameDayRepeat)) {
+            // Cheia perioadei în care s-a făcut completarea
+            long key = !task.isDaily && task.lastCompletionKey > 0
+                    ? task.lastCompletionKey
+                    : Periods.historyKey(task, task.lastCompletionTimestamp);
+            int deleted = db.taskDao().deleteHistory(task.id, key);
+            if (deleted > 0 && task.currentStreak > 0) {
+                task.currentStreak--;
+                // O bifă pusă din greșeală nu are voie să lase în urmă un record nemeritat
+                if (task.previousBestStreak != null) {
+                    task.bestStreak = Math.max(task.previousBestStreak, task.currentStreak);
+                }
+            }
+        }
+        task.previousBestStreak = null;
+        task.lastCompletionKey = 0;
+        task.sameDayRepeat = false;
+        task.isCompleted = false;
+    }
+
+    // --- CREARE / EDITARE / ȘTERGERE ---
+
+    public static void createTask(Context context, Task task) {
+        DayKeyZone.sync(context);
+        AppDatabase db = AppDatabase.getInstance(context);
+        db.runInTransaction(() -> {
+            task.orderIndex = db.taskDao().nextOrderIndex();
+            Periods.ensurePeriodStart(task, System.currentTimeMillis());
+            task.id = (int) db.taskDao().insert(task);
+        });
         scheduleTaskNotification(context, task);
     }
 
     /**
-     * Debifează task-ul. Decrementează streak-ul doar dacă exista o completare
-     * înregistrată pentru perioada curentă (altfel debifarea după un reset ar fura un streak).
+     * Salvează câmpurile din dialogul de editare. Starea (bifă, serie, perioadă) se ia din DB,
+     * nu din {@code edited}, care poate fi deschis de mult.
      */
-    public static void uncompleteTask(Context context, Task task) {
+    public static Task editTask(Context context, Task edited) {
         AppDatabase db = AppDatabase.getInstance(context);
+        return mutate(context, edited.id, (task, now) -> {
+            boolean wasStreakTask = task.isDaily || task.isCooldown24h;
+            boolean wasDaily = task.isDaily;
+            boolean typeChanged = task.isDaily != edited.isDaily
+                    || task.isCooldown24h != edited.isCooldown24h;
+            boolean scheduleChanged = typeChanged || (edited.isDaily
+                    && (task.resetHour != edited.resetHour || task.resetMinute != edited.resetMinute
+                    || task.repeatDays != edited.repeatDays
+                    || task.daysOfWeekMask != edited.daysOfWeekMask));
 
-        if (task.isDaily || task.isCooldown24h) {
-            // Cheia perioadei în care s-a făcut completarea — calculată ÎNAINTE de a
-            // modifica timestamp-ul, altfel ștergem ziua greșită din istoric.
-            long key = task.isDaily
-                    ? Periods.historyKey(task, task.lastCompletionTimestamp)
-                    : Periods.dayKey(task.lastCompletionTimestamp);
-            int deleted = db.taskDao().deleteHistory(task.id, key);
-            if (deleted > 0 && task.currentStreak > 0) {
-                task.currentStreak--;
+            if (task.reminderHour != edited.reminderHour || task.reminderMinute != edited.reminderMinute) {
+                // Reminderul de la ora veche nu mai interesează, chiar dacă întârzie
+                forgetReminder(context, task.id);
             }
-        }
 
-        task.isCompleted = false;
-        resetSubtasks(task);
-        db.taskDao().update(task);
-        scheduleTaskNotification(context, task);
+            task.title = edited.title;
+            task.isDaily = edited.isDaily;
+            task.isCooldown24h = edited.isCooldown24h;
+            task.resetHour = edited.resetHour;
+            task.resetMinute = edited.resetMinute;
+            task.repeatDays = edited.repeatDays;
+            task.daysOfWeekMask = edited.daysOfWeekMask;
+            task.cooldownHours = edited.cooldownHours;
+            task.hasReminder = edited.hasReminder;
+            task.reminderHour = edited.reminderHour;
+            task.reminderMinute = edited.reminderMinute;
+            task.subtasks = mergeSubtasks(task.subtasks, edited.subtasks);
+
+            if (!task.isDaily) {
+                // Doar task-urile zilnice se pot dezgheța din UI; un îngheţ rămas aici ar opri
+                // reminderele pentru totdeauna.
+                task.isFrozen = false;
+                task.frozenSince = 0;
+            }
+
+            if (!scheduleChanged) return;
+            if (wasDaily && task.isDaily && task.daysOfWeekMask == 0 && task.repeatDays > 1) {
+                // La N zile, ziua de start e ancora ciclului: mutată pe azi, ar șterge o bifă
+                // încă valabilă și ar scoate istoricul din ritm. Schimbăm doar ora.
+                task.periodStart = Periods.resetPointOn(task, task.periodStart);
+                rollDailyPeriod(db, task, now);
+            } else if (task.isDaily) {
+                long start = Periods.currentPeriodStart(task, now);
+                if (!wasStreakTask && task.isCompleted && task.lastCompletionTimestamp >= start) {
+                    // "O singură dată" nu scrie istoric; păstrăm bifa de azi la conversie
+                    db.taskDao().insertHistory(new TaskHistory(task.id, task.title, Periods.dayKey(start)));
+                }
+                alignToSchedule(db, task, now);
+            }
+            if (task.isDaily || task.isCooldown24h) {
+                // Istoricul a fost scris pe vechiul ritm: recalculăm seria acum, ca valoarea
+                // afișată să corespundă noului program de la bun început, nu să se
+                // prăbușească mai târziu fără explicație.
+                applyStreaksFromHistory(db, task, now);
+            }
+        });
     }
 
-    public static void toggleTask(Context context, Task task) {
-        if (task.isCompleted) uncompleteTask(context, task);
-        else completeTask(context, task);
+    /** Lista editată, cu bifele actuale din DB pentru subtask-urile păstrate (după titlu). */
+    private static List<Subtask> mergeSubtasks(List<Subtask> current, List<Subtask> edited) {
+        List<Subtask> remaining = current == null ? new ArrayList<>() : new ArrayList<>(current);
+        List<Subtask> merged = new ArrayList<>();
+        if (edited == null) return merged;
+        for (Subtask e : edited) {
+            Subtask subtask = new Subtask(e.title);
+            for (int i = 0; i < remaining.size(); i++) {
+                if (Objects.equals(e.title, remaining.get(i).title)) {
+                    subtask.isCompleted = remaining.remove(i).isCompleted;
+                    break;
+                }
+            }
+            merged.add(subtask);
+        }
+        return merged;
+    }
+
+    /**
+     * Mută task-ul zilnic pe perioada curentă a programului său. Bifa rămâne doar dacă
+     * istoricul are completare pentru perioada respectivă — altfel cele două s-ar contrazice.
+     */
+    private static void alignToSchedule(AppDatabase db, Task task, long now) {
+        task.periodStart = Periods.currentPeriodStart(task, now);
+        boolean done = db.taskDao().countHistory(task.id, Periods.dayKey(task.periodStart)) > 0;
+        if (done != task.isCompleted && task.subtasks != null) {
+            for (Subtask s : task.subtasks) s.isCompleted = done;
+        }
+        task.isCompleted = done;
+        task.sameDayRepeat = false;
+    }
+
+    /** Șterge task-ul; istoricul lui rămâne în statistici. */
+    public static void deleteTask(Context context, Task task) {
+        AppDatabase db = AppDatabase.getInstance(context);
+        db.runInTransaction(() -> {
+            db.taskDao().deleteFreezesForTask(task.id);
+            db.taskDao().delete(task);
+        });
+        task.hasReminder = false;
+        scheduleTaskNotification(context, task); // anulează alarma
+        NotificationReceiver.dismiss(context, task.id);
     }
 
     /**
@@ -254,6 +484,8 @@ public class TaskHelper {
             for (TaskHistory h : history) doneDays.add(h.dateTimestamp);
         }
 
+        long cutoff = task.streakResetAt > 0 ? Periods.dayKey(task.streakResetAt) : Long.MIN_VALUE;
+
         if (!task.isDaily) {
             // Cooldown: seria e numărul total de completări, deci ziua lipsă e pur și simplu ieri.
             // Scădem o zi calendaristică, nu 24h fixe — la trecerea la ora de vară/iarnă
@@ -262,7 +494,8 @@ public class TaskHelper {
             cal.setTimeInMillis(Periods.dayKey(now));
             cal.add(Calendar.DAY_OF_YEAR, -1);
             long yesterday = cal.getTimeInMillis();
-            return doneDays.contains(yesterday) ? 0 : yesterday;
+            // O zi dinaintea resetării manuale n-ar intra în serie, deci n-are ce repara
+            return (yesterday < cutoff || doneDays.contains(yesterday)) ? 0 : yesterday;
         }
 
         Set<Long> frozenDays = new HashSet<>();
@@ -271,7 +504,6 @@ public class TaskHelper {
         }
 
         Periods.ensurePeriodStart(task, now);
-        long cutoff = task.streakResetAt > 0 ? Periods.dayKey(task.streakResetAt) : Long.MIN_VALUE;
 
         // Perioada curentă e încă deschisă — se bifează normal, nu se restaurează.
         long cursor = Periods.previousScheduledDayKey(task, Periods.dayKey(task.periodStart));
@@ -359,7 +591,7 @@ public class TaskHelper {
             while (chain.contains(c)) {
                 visited.add(c);
                 if (keys.contains(c)) run++;
-                c = nextScheduledDayKey(task, c);
+                c = Periods.nextScheduledDayKey(task, c);
             }
             if (run > best) best = run;
         }
@@ -367,146 +599,141 @@ public class TaskHelper {
         return new int[]{current, Math.max(best, current)};
     }
 
-    private static long nextScheduledDayKey(Task task, long dayKey) {
-        return Periods.nextPeriodStart(task, dayKey);
-    }
-
-    /**
-     * Recalculează și salvează seria din istoric pentru un singur task.
-     *
-     * De apelat după o schimbare de program (ritm, zile active, oră de reset):
-     * cheile din istoric au fost scrise pe vechiul ritm, deci lanțul se poate rupe.
-     * Fără asta numărul afișat rămâne cel vechi și se prăbușește abia mai târziu,
-     * la prima restaurare / resetare / import, fără nicio explicație pentru
-     * utilizator.
-     */
-    public static void refreshStreakFromHistory(Context context, Task task) {
-        if (!(task.isDaily || task.isCooldown24h)) return;
-        AppDatabase db = AppDatabase.getInstance(context);
-        long now = System.currentTimeMillis();
+    /** Recalculează seria din istoric și îngheţuri; recordul nu scade niciodată. */
+    private static void applyStreaksFromHistory(AppDatabase db, Task task, long now) {
         int[] streaks = recomputeStreaks(task,
                 db.taskDao().getHistoryForTask(task.id),
                 db.taskDao().getFreezesForTask(task.id), now);
         task.currentStreak = streaks[0];
         task.bestStreak = Math.max(task.bestStreak, streaks[1]);
-        db.taskDao().update(task);
+        task.previousBestStreak = null;
     }
 
     /**
-     * Rulat după importul unui backup: reconstruiește periodStart și streak-urile
-     * din istoric, ca seria să revină la valoarea reală, nu la 1.
+     * Import complet: înlocuiește datele, reconstruiește seriile și aduce totul la zi.
+     * Aruncă excepție dacă backupul e invalid, caz în care datele existente rămân neatinse.
+     */
+    public static void restoreBackup(Context context, BackupData backup) {
+        AppDatabase db = AppDatabase.getInstance(context);
+        List<Task> previous = db.taskDao().getAllTasks();
+        db.runInTransaction(() -> {
+            TaskRepository.importBackup(context, backup);
+            recomputeAllFromHistory(context);
+        });
+        // Alarmele și notificările task-urilor înlocuite nu mai au la ce se referi
+        for (Task old : previous) {
+            old.hasReminder = false;
+            scheduleTaskNotification(context, old);
+            NotificationReceiver.dismiss(context, old.id);
+        }
+        checkAndResetTasks(context);
+        rescheduleAllReminders(context);
+    }
+
+    /**
+     * Rulat după importul unui backup: reconstruiește streak-urile din istoric, ca seria să
+     * revină la valoarea reală, nu la 1. periodStart se păstrează: pentru "la N zile" e
+     * singura ancoră a ciclului, iar fără ea cheile din istoric n-ar mai cădea pe ritm.
      */
     public static void recomputeAllFromHistory(Context context) {
         AppDatabase db = AppDatabase.getInstance(context);
         long now = System.currentTimeMillis();
         for (Task task : db.taskDao().getAllTasks()) {
             if (!(task.isDaily || task.isCooldown24h)) continue;
-            task.periodStart = 0;
+            if (task.periodStart > now + FUTURE_TOLERANCE_MS) task.periodStart = 0;
             Periods.ensurePeriodStart(task, now);
-            List<TaskHistory> history = db.taskDao().getHistoryForTask(task.id);
-            List<StreakFreeze> freezes = db.taskDao().getFreezesForTask(task.id);
-            int[] streaks = recomputeStreaks(task, history, freezes, now);
-            task.currentStreak = streaks[0];
-            task.bestStreak = Math.max(task.bestStreak, streaks[1]);
+            applyStreaksFromHistory(db, task, now);
             db.taskDao().update(task);
         }
     }
 
     // --- NOTIFICĂRI ---
 
-    /** Programează (sau anulează) alarma de reminder pentru un task. */
+    private static SharedPreferences pendingReminders(Context context) {
+        return context.getSharedPreferences("pending_reminders", Context.MODE_PRIVATE);
+    }
+
+    private static void forgetReminder(Context context, int taskId) {
+        pendingReminders(context).edit().remove(String.valueOf(taskId)).apply();
+    }
+
+    /** Un reminder ajuns la termen mai are rost? Cel al unei perioade deja închise, nu. */
+    static boolean isReminderDue(Task task, long scheduledAt, long now) {
+        return scheduledAt > 0 && scheduledAt <= now
+                && task.hasReminder && !task.isCooldown24h && !task.isCompleted && !task.isFrozen
+                && (!task.isDaily || scheduledAt >= task.periodStart);
+    }
+
+    /**
+     * Programează (sau anulează) alarma de reminder pentru un task.
+     *
+     * Fără permisiunea de alarme exacte, Android poate întârzia alarma cu minute bune.
+     * Reprogramarea ei în acest interval ar pierde reminderul, așa că ținem minte momentul
+     * programat, iar dacă a trecut fără să fi sunat îl afișăm acum. Tot pe aici trece și
+     * alarma propriu-zisă, deci un reminder apare o singură dată.
+     */
     public static void scheduleTaskNotification(Context context, Task task) {
+        long now = System.currentTimeMillis();
+        String reminderKey = String.valueOf(task.id);
+        if (isReminderDue(task, pendingReminders(context).getLong(reminderKey, 0), now)) {
+            NotificationReceiver.showReminder(context, task);
+        }
+
         AlarmManager alarmManager = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         Intent intent = new Intent(context, NotificationReceiver.class);
         intent.putExtra(NotificationReceiver.EXTRA_TASK_ID, task.id);
         PendingIntent pendingIntent = PendingIntent.getBroadcast(context, task.id, intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        // Serie înghețată = pauză: nu mai insistăm cu remindere
-        if (!task.hasReminder || task.isFrozen) {
+        long triggerTime = nextReminderTime(task, now);
+        if (triggerTime == 0) {
             alarmManager.cancel(pendingIntent);
+            forgetReminder(context, task.id);
             return;
         }
-
-        long triggerTime;
-        if (task.isCooldown24h) {
-            if (task.isCompleted) {
-                triggerTime = task.lastCompletionTimestamp + ((long) task.cooldownHours * 60 * 60 * 1000L);
-                if (triggerTime < System.currentTimeMillis()) return;
-            } else {
-                alarmManager.cancel(pendingIntent);
-                return;
-            }
-        } else {
-            if (task.isCompleted) {
-                alarmManager.cancel(pendingIntent);
-                return;
-            }
-            Calendar now = Calendar.getInstance();
-            Calendar alarmTime = Calendar.getInstance();
-            alarmTime.set(Calendar.HOUR_OF_DAY, task.reminderHour);
-            alarmTime.set(Calendar.MINUTE, task.reminderMinute);
-            alarmTime.set(Calendar.SECOND, 0);
-            alarmTime.set(Calendar.MILLISECOND, 0);
-            if (!alarmTime.after(now)) alarmTime.add(Calendar.DAY_OF_YEAR, 1);
-            // Cu mască de zile, sărim peste zilele în care task-ul nu e programat
-            if (task.isDaily && task.daysOfWeekMask != 0) {
-                for (int i = 0; i < 7 && !Periods.maskHasDay(task.daysOfWeekMask, alarmTime); i++) {
-                    alarmTime.add(Calendar.DAY_OF_YEAR, 1);
-                }
-            } else if (task.isDaily && task.repeatDays > 1) {
-                // La "o dată la N zile" reminderul sună doar în ziua în care începe o
-                // perioadă nouă — altfel un task la 3 zile ar suna în fiecare zi.
-                alarmTime = periodStartReminder(task, now, alarmTime);
-            }
-            triggerTime = alarmTime.getTimeInMillis();
-        }
+        pendingReminders(context).edit().putLong(reminderKey, triggerTime).apply();
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (alarmManager.canScheduleExactAlarms()) {
-                    alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent);
-                } else {
-                    alarmManager.set(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent);
-                }
-            } else {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()) {
                 alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent);
+            } else {
+                // Fără permisiunea de alarme exacte: aproximativ, dar trece și prin Doze
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerTime, pendingIntent);
             }
         } catch (SecurityException e) {
-            e.printStackTrace();
+            Log.w(TAG, "Could not schedule reminder", e);
         }
     }
 
     /**
-     * Primul moment de reminder care cade în ziua de început a unei perioade, cel
-     * puțin la {@code earliest} și strict în viitor. Folosit pentru task-urile
-     * "o dată la N zile", unde zilele din interiorul perioadei nu merită notificare.
+     * Când trebuie să sune următorul reminder, sau 0 dacă nu e nimic de anunțat.
+     *
+     * Pentru task-uri zilnice există un reminder per perioadă (vezi Periods.reminderTime).
+     * Un task deja bifat primește direct reminderul perioadei URMĂTOARE —
+     * dacă am aștepta resetul ca să-l programăm, un reminder la ora resetului (sau la
+     * câteva minute după) ar fi mereu ratat.
      */
-    private static Calendar periodStartReminder(Task task, Calendar now, Calendar earliest) {
-        Periods.ensurePeriodStart(task, now.getTimeInMillis());
+    public static long nextReminderTime(Task task, long now) {
+        // Serie înghețată = pauză: nu mai insistăm cu remindere
+        if (!task.hasReminder || task.isFrozen) return 0;
 
-        long periodStart = task.periodStart;
-        long earliestDay = Periods.dayKey(earliest.getTimeInMillis());
-        while (Periods.dayKey(periodStart) < earliestDay) {
-            periodStart = Periods.nextPeriodStart(task, periodStart);
+        if (task.isCooldown24h) {
+            return task.isCompleted ? Math.max(now, cooldownEnd(task)) : 0;
+        }
+        if (!task.isDaily) {
+            return task.isCompleted ? 0
+                    : Periods.firstTimeAtOrAfter(now + 1, task.reminderHour, task.reminderMinute);
         }
 
-        Calendar candidate = reminderTimeOn(task, periodStart);
-        if (!candidate.after(now)) {
-            candidate = reminderTimeOn(task, Periods.nextPeriodStart(task, periodStart));
+        Periods.ensurePeriodStart(task, now);
+        long period = task.isCompleted
+                ? Periods.nextPeriodStart(task, task.periodStart) : task.periodStart;
+        long trigger = Periods.reminderTime(task, period);
+        while (trigger <= now) {
+            period = Periods.nextPeriodStart(task, period);
+            trigger = Periods.reminderTime(task, period);
         }
-        return candidate;
-    }
-
-    /** Ora de reminder în ziua în care începe perioada dată. */
-    private static Calendar reminderTimeOn(Task task, long periodStart) {
-        Calendar cal = Calendar.getInstance();
-        cal.setTimeInMillis(Periods.dayKey(periodStart));
-        cal.set(Calendar.HOUR_OF_DAY, task.reminderHour);
-        cal.set(Calendar.MINUTE, task.reminderMinute);
-        cal.set(Calendar.SECOND, 0);
-        cal.set(Calendar.MILLISECOND, 0);
-        return cal;
+        return trigger;
     }
 
     /** Reprogramează toate reminderele (după boot sau import). */
@@ -533,7 +760,7 @@ public class TaskHelper {
             intent.setPackage(context.getPackageName());
             context.sendBroadcast(intent);
         } catch (Exception e) {
-            e.printStackTrace();
+            Log.w(TAG, "Widget update failed", e);
         }
     }
 }

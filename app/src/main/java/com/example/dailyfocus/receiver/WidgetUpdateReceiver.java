@@ -15,12 +15,16 @@ public class WidgetUpdateReceiver extends BroadcastReceiver {
         final PendingResult pendingResult = goAsync();
         TaskRepository.execute(() -> {
             try {
-                // 1. Verificăm resetările zilnice/cooldown
-                TaskHelper.checkAndResetTasks(context);
-                // 2. Forțăm actualizarea widget-ului (poate s-a schimbat ziua)
-                TaskHelper.updateWidget(context);
-                // 3. Reprogramăm următoarea alarmă
+                // 1. Reprogramăm următoarea alarmă; prima, ca o eroare mai jos să nu
+                //    oprească definitiv verificările
                 scheduleNextAlarm(context);
+                // 2. Verificăm resetările zilnice/cooldown
+                TaskHelper.checkAndResetTasks(context, true);
+                //    Tot acum afișăm reminderele întârziate: fără permisiunea de alarme exacte,
+                //    sistemul le poate amâna până la o oră
+                TaskHelper.rescheduleAllReminders(context);
+                // 3. Forțăm actualizarea widget-ului (poate s-a schimbat ziua)
+                TaskHelper.updateWidget(context);
             } finally {
                 pendingResult.finish();
             }

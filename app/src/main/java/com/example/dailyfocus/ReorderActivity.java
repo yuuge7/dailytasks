@@ -27,6 +27,7 @@ public class ReorderActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_reorder);
         setTitle(R.string.reorder_title);
+        SystemBars.padContent(this);
 
         db = AppDatabase.getInstance(this);
 
@@ -48,6 +49,7 @@ public class ReorderActivity extends AppCompatActivity {
             public boolean onMove(@NonNull RecyclerView recyclerView, @NonNull RecyclerView.ViewHolder viewHolder, @NonNull RecyclerView.ViewHolder target) {
                 int fromPosition = viewHolder.getAdapterPosition();
                 int toPosition = target.getAdapterPosition();
+                if (fromPosition == RecyclerView.NO_POSITION || toPosition == RecyclerView.NO_POSITION) return false;
 
                 Task item = tasks.remove(fromPosition);
                 tasks.add(toPosition, item);
@@ -63,22 +65,17 @@ public class ReorderActivity extends AppCompatActivity {
                 super.clearView(recyclerView, viewHolder);
                 // Când lăsăm task-ul, salvăm imediat noua ordine
                 final List<Task> snapshot = new ArrayList<>(tasks);
-                TaskRepository.execute(() -> {
+                TaskRepository.executeThen(() -> db.runInTransaction(() -> {
                     for (int i = 0; i < snapshot.size(); i++) {
-                        Task task = snapshot.get(i);
-                        task.orderIndex = i;
-                        db.taskDao().update(task);
+                        db.taskDao().updateOrder(snapshot.get(i).id, i);
                     }
-                });
+                }), () -> TaskHelper.updateWidget(ReorderActivity.this));
             }
         };
 
         new ItemTouchHelper(itemTouchHelperCallback).attachToRecyclerView(recyclerView);
 
-        findViewById(R.id.btnSaveOrder).setOnClickListener(v -> {
-            TaskHelper.updateWidget(this);
-            finish();
-        });
+        findViewById(R.id.btnSaveOrder).setOnClickListener(v -> finish());
     }
 
     // Mini-adaptor vizual pentru ecranul de reordonare (arată doar numele)
@@ -96,7 +93,7 @@ public class ReorderActivity extends AppCompatActivity {
 
         @Override
         public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
-            holder.textView.setText("☰   " + tasks.get(position).title);
+            holder.textView.setText(getString(R.string.reorder_row, tasks.get(position).title));
         }
 
         @Override

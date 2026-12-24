@@ -2,6 +2,7 @@ package com.example.dailyfocus;
 
 import android.content.Context;
 import android.graphics.Paint;
+import android.text.format.DateUtils;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -12,7 +13,9 @@ import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.RecyclerView;
 import com.example.dailyfocus.data.Subtask;
 import com.example.dailyfocus.data.Task;
-import java.util.Calendar;
+import com.example.dailyfocus.utils.TaskHelper;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 
@@ -94,11 +97,11 @@ public class TaskAdapter extends RecyclerView.Adapter<TaskAdapter.TaskViewHolder
             }
         } else if (task.isCooldown24h) {
             if (task.isCompleted) {
-                long resetTimeMillis = task.lastCompletionTimestamp + ((long) task.cooldownHours * 60 * 60 * 1000L);
-                Calendar cal = Calendar.getInstance();
-                cal.setTimeInMillis(resetTimeMillis);
+                long end = TaskHelper.cooldownEnd(task);
+                // Peste o zi, doar ora ar sugera că task-ul revine azi
+                String pattern = DateUtils.isToday(end) ? "HH:mm" : "d MMM, HH:mm";
                 details.append(context.getString(R.string.detail_cooldown_back,
-                        String.format(Locale.US, "%02d:%02d", cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE))));
+                        new SimpleDateFormat(pattern, Locale.getDefault()).format(new Date(end))));
             } else {
                 details.append(context.getString(R.string.detail_cooldown_available, task.cooldownHours));
             }
@@ -124,11 +127,9 @@ public class TaskAdapter extends RecyclerView.Adapter<TaskAdapter.TaskViewHolder
 
         holder.type.setText(details.toString());
 
-        if (task.isDaily || task.isCooldown24h) {
-            holder.btnInfo.setVisibility(View.VISIBLE);
-        } else {
-            holder.btnInfo.setVisibility(View.GONE);
-        }
+        holder.checkBox.setContentDescription(task.title);
+        holder.btnInfo.setContentDescription(context.getString(R.string.task_options, task.title));
+        holder.btnDelete.setContentDescription(context.getString(R.string.delete_task, task.title));
 
         holder.checkBox.setOnClickListener(v -> {
             if (listener != null) listener.onCheckClick(task);

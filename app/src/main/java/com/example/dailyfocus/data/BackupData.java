@@ -7,6 +7,8 @@ public class BackupData {
     public List<TaskHistory> history;
     // Zilele acoperite de îngheţ; lipsesc în backupurile vechi (rămân null).
     public List<StreakFreeze> freezes;
+    // Fusul în care au fost scrise cheile de zi; lipsește în backupurile vechi.
+    public String timeZone;
 
     public BackupData() {}
 

@@ -10,6 +10,7 @@ import com.example.dailyfocus.TaskAdapter;
 import com.example.dailyfocus.data.AppDatabase;
 import com.example.dailyfocus.data.Subtask;
 import com.example.dailyfocus.data.Task;
+import com.example.dailyfocus.utils.TaskHelper;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -49,7 +50,7 @@ public class TaskRemoteViewsFactory implements RemoteViewsService.RemoteViewsFac
         if (task.isCooldown24h) {
             if (task.isCompleted) {
                 long now = System.currentTimeMillis();
-                long resetTime = task.lastCompletionTimestamp + ((long) task.cooldownHours * 60 * 60 * 1000L);
+                long resetTime = TaskHelper.cooldownEnd(task);
                 long diff = resetTime - now;
 
                 if (diff > 0) {
@@ -121,7 +122,10 @@ public class TaskRemoteViewsFactory implements RemoteViewsService.RemoteViewsFac
     @Override
     public int getViewTypeCount() { return 1; }
     @Override
-    public long getItemId(int position) { return position; }
+    public long getItemId(int position) {
+        // hasStableIds: id-ul trebuie să urmeze task-ul, nu poziția
+        return position < tasks.size() ? tasks.get(position).id : position;
+    }
     @Override
     public boolean hasStableIds() { return true; }
 }

@@ -33,6 +33,8 @@ val appVersionCode: Int = appVersionName.split(".").let { parts ->
     val major = parts.getOrNull(0)?.trim()?.toIntOrNull() ?: 0
     val minor = parts.getOrNull(1)?.trim()?.toIntOrNull() ?: 0
     val patch = parts.getOrNull(2)?.trim()?.toIntOrNull() ?: 0
+    // Two digits each: 1.100 would otherwise collide with 2.0
+    require(minor < 100 && patch < 100) { "minor and patch must stay below 100: $appVersionName" }
     major * 10000 + minor * 100 + patch
 }
 
@@ -65,6 +67,10 @@ android {
         }
     }
 
+    // Instrumented tests wipe the database and reschedule alarms. They run in a copy of
+    // the app with its own id, so an installed DailyFocus keeps its data.
+    testBuildType = "isolated"
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -75,6 +81,10 @@ android {
             if (releaseStoreFile != null) {
                 signingConfig = signingConfigs.getByName("release")
             }
+        }
+        create("isolated") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".isolated"
         }
     }
     compileOptions {
@@ -88,9 +98,6 @@ dependencies {
     implementation(libs.material)
     implementation(libs.activity)
     implementation(libs.constraintlayout)
-    implementation(libs.appcompat.v161)
-    implementation(libs.material.v190)
-    implementation(libs.constraintlayout.v214)
     implementation("androidx.room:room-runtime:2.8.4")
     implementation("com.google.code.gson:gson:2.10.1")
     annotationProcessor("androidx.room:room-compiler:2.8.4")

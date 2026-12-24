@@ -15,7 +15,7 @@ public interface TaskDao {
     List<Task> getAllTasks();
 
     // Aducem task-urile fix în ordinea lor pentru editare
-    @Query("SELECT * FROM tasks ORDER BY orderIndex ASC")
+    @Query("SELECT * FROM tasks ORDER BY orderIndex ASC, id DESC")
     List<Task> getAllTasksForReordering();
 
     @Query("SELECT * FROM tasks WHERE id = :id LIMIT 1")
@@ -36,6 +36,17 @@ public interface TaskDao {
     @Query("SELECT COUNT(*) FROM tasks WHERE isCompleted = 1")
     int getCompletedCount();
 
+    // Actualizează doar ordinea: un update pe tot rândul ar suprascrie bifări făcute
+    // între timp din widget sau notificare.
+    @Query("UPDATE tasks SET orderIndex = :orderIndex WHERE id = :id")
+    void updateOrder(int id, int orderIndex);
+
+    @Query("SELECT COALESCE(MAX(orderIndex) + 1, 0) FROM tasks")
+    int nextOrderIndex();
+
+    @Query("DELETE FROM tasks")
+    void deleteAllTasks();
+
     // --- ISTORIC ---
     // IGNORE + index unic (taskId, dateTimestamp): întoarce -1 dacă ziua era deja înregistrată.
     // Streak-ul se incrementează doar când insertul chiar a avut loc.
@@ -49,6 +60,12 @@ public interface TaskDao {
 
     @Query("SELECT * FROM task_history WHERE taskId = :taskId ORDER BY dateTimestamp ASC")
     List<TaskHistory> getHistoryForTask(int taskId);
+
+    @Query("SELECT COUNT(*) FROM task_history WHERE taskId = :taskId AND dateTimestamp = :dateTimestamp")
+    int countHistory(int taskId, long dateTimestamp);
+
+    @Query("DELETE FROM task_history")
+    void deleteAllHistory();
 
     @Query("SELECT * FROM task_history ORDER BY dateTimestamp ASC")
     List<TaskHistory> getAllHistory();
@@ -70,6 +87,12 @@ public interface TaskDao {
 
     @Query("SELECT * FROM streak_freezes ORDER BY dayKey ASC")
     List<StreakFreeze> getAllFreezes();
+
+    @Query("DELETE FROM streak_freezes")
+    void deleteAllFreezes();
+
+    @Query("DELETE FROM streak_freezes WHERE taskId = :taskId")
+    void deleteFreezesForTask(int taskId);
 
     @Query("DELETE FROM streak_freezes WHERE taskId = :taskId AND dayKey < :cutoff")
     int deleteFreezesBefore(int taskId, long cutoff);

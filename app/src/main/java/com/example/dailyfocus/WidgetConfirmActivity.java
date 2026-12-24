@@ -3,8 +3,6 @@ package com.example.dailyfocus;
 import android.app.AlertDialog;
 import android.os.Bundle;
 import androidx.appcompat.app.AppCompatActivity;
-import com.example.dailyfocus.data.AppDatabase;
-import com.example.dailyfocus.data.Task;
 import com.example.dailyfocus.data.TaskRepository;
 import com.example.dailyfocus.utils.TaskHelper;
 
@@ -20,8 +18,8 @@ public class WidgetConfirmActivity extends AppCompatActivity {
             return;
         }
 
-        AppDatabase db = AppDatabase.getInstance(this);
-        TaskRepository.query(() -> db.taskDao().getTaskById(taskId), task -> {
+        TaskRepository.query(() -> TaskHelper.loadCurrent(this, taskId), task -> {
+            if (isFinishing() || isDestroyed()) return;
             if (task == null || !task.isCompleted) {
                 finish();
                 return;

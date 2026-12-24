@@ -28,14 +28,14 @@ beyond the Android Gradle Plugin.
 | | |
 |---|---|
 | **Task management** | Create, edit, reorder and delete tasks. Swipe right to complete, swipe left to delete. |
-| **Subtasks** | Break a task into steps; ticking the last one completes the parent. |
+| **Subtasks** | Break a task into steps; ticking the last one completes the parent. Steps start unticked again each period. |
 | **Flexible schedules** | Daily at a fixed reset hour, every *N* days, on selected weekdays (e.g. Mon/Wed/Fri), or on a configurable cooldown timer. |
 | **Streaks** | Current streak plus an all-time record per task, computed from real history rather than a running counter. |
 | **Freeze a streak** | Going away? Freeze a task and missed days stop breaking the chain — reminders pause, check-offs still count. |
 | **Reset a streak** | Start a counter over from the current period, optionally clearing the all-time record too. |
 | **Restore a streak** | Repair a single missed day and recompute the whole chain from history. |
 | **History & heatmap** | Per-task completion log and a GitHub-style activity heatmap in Stats. |
-| **Reminders** | Exact-alarm notifications with an inline *Complete* action; alarms are restored after reboot. |
+| **Reminders** | Exact-alarm notifications with an inline *Complete* action; alarms are restored after a reboot, an app update or a clock/time-zone change. Without the *Alarms & reminders* permission (off by default on Android 14+) they may arrive up to about 15 minutes late. |
 | **Home screen widget** | View and toggle tasks without opening the app; follows the system light/dark theme. |
 | **Backup** | Manual JSON export/import plus automatic daily backups (last 7 kept), restorable in-app. |
 
@@ -68,7 +68,7 @@ in [`Periods`](app/src/main/java/com/example/dailyfocus/utils/Periods.java).
 ## Tech stack
 
 - **Language** — Java 11 source level
-- **Database** — Room (SQLite, schema v8) with hand-written migrations; all access is async
+- **Database** — Room (SQLite, schema v9) with hand-written migrations; all access is async
   through a single-threaded repository
 - **UI** — XML layouts with Material Components, day/night theme-aware
 - **Widget** — `AppWidgetProvider` + `RemoteViewsService`
@@ -238,7 +238,10 @@ not per machine.
 Issues and pull requests are welcome.
 
 1. Fork the repository and create a branch off `main`.
-2. Build and run the app before opening a PR: `./gradlew :app:assembleDebug`.
+2. Build and test before opening a PR: `./gradlew :app:assembleDebug :app:testDebugUnitTest`, plus
+   `:app:connectedIsolatedAndroidTest` with a device or emulator attached. Those tests wipe
+   their database, so they run in a separate `com.example.dailyfocus.isolated` app and leave
+   an installed DailyFocus alone.
 3. Match the surrounding code style — plain Java, no new frameworks, no formatting-only churn.
 4. Keep database changes migration-safe: bump the version in
    [`AppDatabase`](app/src/main/java/com/example/dailyfocus/data/AppDatabase.java) and add a

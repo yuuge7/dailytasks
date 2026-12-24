@@ -13,6 +13,7 @@ import com.example.dailyfocus.WidgetSubtaskActivity;
 import com.example.dailyfocus.data.AppDatabase;
 import com.example.dailyfocus.data.Task;
 import com.example.dailyfocus.data.TaskRepository;
+import com.example.dailyfocus.receiver.WidgetUpdateReceiver;
 import com.example.dailyfocus.utils.TaskHelper;
 
 public class TaskWidgetProvider extends AppWidgetProvider {
@@ -27,7 +28,7 @@ public class TaskWidgetProvider extends AppWidgetProvider {
 
             java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("EEEE, d MMMM", java.util.Locale.getDefault());
             String dateStr = sdf.format(new java.util.Date());
-            dateStr = dateStr.substring(0, 1).toUpperCase() + dateStr.substring(1);
+            dateStr = dateStr.substring(0, 1).toUpperCase(java.util.Locale.getDefault()) + dateStr.substring(1);
             views.setTextViewText(R.id.widgetDate, dateStr);
 
             Intent intent = new Intent(context, TaskWidgetService.class);
@@ -49,6 +50,12 @@ public class TaskWidgetProvider extends AppWidgetProvider {
     }
 
     @Override
+    public void onEnabled(Context context) {
+        // Widget pus pe ecran înainte de prima deschidere a aplicației
+        WidgetUpdateReceiver.scheduleNextAlarm(context);
+    }
+
+    @Override
     public void onReceive(Context context, Intent intent) {
         super.onReceive(context, intent);
 
@@ -59,9 +66,17 @@ public class TaskWidgetProvider extends AppWidgetProvider {
             final PendingResult pendingResult = goAsync();
             TaskRepository.execute(() -> {
                 try {
-                    AppDatabase db = AppDatabase.getInstance(context);
-                    Task task = db.taskDao().getTaskById(taskId);
+                    Task task = AppDatabase.getInstance(context).taskDao().getTaskById(taskId);
                     if (task == null) return;
+                    boolean shownCompleted = task.isCompleted;
+                    task = TaskHelper.loadCurrent(context, taskId);
+                    if (task == null) return;
+                    if (shownCompleted && !task.isCompleted) {
+                        // Perioada s-a închis între timp: widget-ul arăta bifa veche. Doar îl
+                        // împrospătăm, ca atingerea să nu bifeze din greșeală perioada nouă.
+                        TaskHelper.updateWidget(context);
+                        return;
+                    }
 
                     if (task.isCompleted) {
                         // Task completat -> popup de confirmare pentru debifare

@@ -28,21 +28,30 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".TaskDetailsActivity" />
-        <activity android:name=".ReorderActivity" android:title="Schimbă Ordinea" />
+        <activity
+            android:name=".TaskDetailsActivity"
+            android:exported="false" />
+        <activity
+            android:name=".ReorderActivity"
+            android:exported="false"
+            android:label="@string/reorder_title" />
         <activity
             android:name=".WidgetConfirmActivity"
+            android:taskAffinity=""
             android:theme="@style/Theme.AppCompat.Dialog.Alert"
             android:excludeFromRecents="true"
             android:exported="false" />
         <activity
             android:name=".WidgetSubtaskActivity"
+            android:taskAffinity=""
             android:theme="@style/Theme.AppCompat.Dialog.Alert"
             android:excludeFromRecents="true"
             android:exported="false" />
+        <!-- Neexportat: sistemul îi livrează oricum APPWIDGET_UPDATE, dar altă aplicație nu mai
+             poate trimite ACTION_TOGGLE_TASK ca să bifeze task-uri. -->
         <receiver
             android:name=".widget.TaskWidgetProvider"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -54,6 +63,7 @@
 
         <service
             android:name=".widget.TaskWidgetService"
+            android:exported="false"
             android:permission="android.permission.BIND_REMOTEVIEWS" />
 
         <receiver
@@ -64,9 +74,13 @@
             android:exported="false" />
         <receiver
             android:name=".receiver.BootReceiver"
-            android:exported="true">
+            android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
     </application>

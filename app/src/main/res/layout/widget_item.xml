@@ -13,6 +13,7 @@
         android:id="@+id/widgetItemCheck"
         android:layout_width="22dp"
         android:layout_height="22dp"
+        android:importantForAccessibility="no"
         android:src="@android:drawable/checkbox_off_background"/>
 
     <LinearLayout

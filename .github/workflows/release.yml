@@ -32,11 +32,14 @@ concurrency:
 jobs:
   release:
     name: Build and publish
+    # A manual run can be started from any branch, and the bump step pushes HEAD to
+    # main: without this guard it would publish unmerged work.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Full history + tags: the bump is derived from the commits since the
           # last release tag, so a shallow clone would see nothing.
@@ -44,6 +47,8 @@ jobs:
 
       - name: Decide next version
         id: version
+        env:
+          REQUESTED_BUMP: ${{ github.event.inputs.bump || 'auto' }}
         run: |
           set -euo pipefail
 
@@ -52,9 +57,14 @@ jobs:
             echo "::error file=version.properties::Could not read versionName"
             exit 1
           fi
+          # The value ends up in shell commands, a tag and a file name below
+          if ! [[ "$current" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error file=version.properties::versionName must look like 1.2 or 1.2.3"
+            exit 1
+          fi
           echo "Current version: $current"
 
-          requested="${{ github.event.inputs.bump || 'auto' }}"
+          requested="$REQUESTED_BUMP"
 
           if ! git rev-parse -q --verify "refs/tags/v$current" >/dev/null; then
             # Someone bumped version.properties by hand — honour it verbatim.
@@ -70,12 +80,14 @@ jobs:
               bodies="$(git log --format=%B "v$current..HEAD")"
 
               level="none"
-              if printf '%s\n' "$bodies"   | grep -qiE '^BREAKING[ -]CHANGE:' \
-              || printf '%s\n' "$subjects" | grep -qE  '^[a-zA-Z]+(\([^)]*\))?!:'; then
+              # Here-strings, not pipes: with pipefail, grep -q closing a pipe early makes
+              # a match look like a failure once the log is long enough.
+              if grep -qiE '^BREAKING[ -]CHANGE:' <<< "$bodies" \
+              || grep -qE  '^[a-zA-Z]+(\([^)]*\))?!:' <<< "$subjects"; then
                 level="major"
-              elif printf '%s\n' "$subjects" | grep -qE '^feat(\([^)]*\))?:'; then
+              elif grep -qE '^feat(\([^)]*\))?:' <<< "$subjects"; then
                 level="minor"
-              elif printf '%s\n' "$subjects" | grep -qE '^(fix|perf)(\([^)]*\))?:'; then
+              elif grep -qE '^(fix|perf)(\([^)]*\))?:' <<< "$subjects"; then
                 level="patch"
               fi
               echo "Commits since v$current imply: $level"
@@ -141,7 +153,7 @@ jobs:
 
       - name: Set up JDK 17
         if: steps.version.outputs.publish == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'

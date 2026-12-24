@@ -3,19 +3,15 @@ package com.example.dailyfocus;
 import android.app.AlertDialog;
 import android.os.Bundle;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import androidx.appcompat.app.AppCompatActivity;
-import com.example.dailyfocus.data.AppDatabase;
-import com.example.dailyfocus.data.Subtask;
 import com.example.dailyfocus.data.Task;
 import com.example.dailyfocus.data.TaskRepository;
 import com.example.dailyfocus.utils.TaskHelper;
 
 public class WidgetSubtaskActivity extends AppCompatActivity {
 
-    private AppDatabase db;
     private Task task;
 
     @Override
@@ -28,8 +24,8 @@ public class WidgetSubtaskActivity extends AppCompatActivity {
             return;
         }
 
-        db = AppDatabase.getInstance(this);
-        TaskRepository.query(() -> db.taskDao().getTaskById(taskId), loaded -> {
+        TaskRepository.query(() -> TaskHelper.loadCurrent(this, taskId), loaded -> {
+            if (isFinishing() || isDestroyed()) return;
             task = loaded;
             if (task == null || task.isCompleted || task.subtasks == null || task.subtasks.isEmpty()) {
                 finish();
@@ -45,39 +41,11 @@ public class WidgetSubtaskActivity extends AppCompatActivity {
         rootLayout.setPadding(50, 40, 50, 40);
 
         ScrollView scrollView = new ScrollView(this);
-        LinearLayout checkboxContainer = new LinearLayout(this);
-        checkboxContainer.setOrientation(LinearLayout.VERTICAL);
-
-        for (Subtask sub : task.subtasks) {
-            CheckBox cb = new CheckBox(this);
-            cb.setText(sub.title);
-            cb.setChecked(sub.isCompleted);
-            cb.setTextSize(16);
-            cb.setPadding(10, 16, 10, 16);
-
-            cb.setOnCheckedChangeListener((btn, isChecked) -> {
-                sub.isCompleted = isChecked;
-
-                boolean allDone = true;
-                for (Subtask s : task.subtasks) {
-                    if (!s.isCompleted) allDone = false;
-                }
-
-                if (allDone) {
-                    TaskRepository.executeThen(() -> {
-                        TaskHelper.completeTask(this, task);
-                    }, () -> {
-                        TaskHelper.updateWidget(this);
-                        finish();
-                    });
-                } else {
-                    TaskRepository.execute(() -> db.taskDao().update(task));
-                }
-            });
-            checkboxContainer.addView(cb);
-        }
-
-        scrollView.addView(checkboxContainer);
+        scrollView.addView(new SubtaskChecklist(this, task, saved -> {
+            if (saved != null && !saved.isCompleted) return;
+            TaskHelper.updateWidget(this);
+            finish();
+        }).view);
         rootLayout.addView(scrollView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 

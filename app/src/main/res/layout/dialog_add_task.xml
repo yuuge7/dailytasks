@@ -134,6 +134,15 @@
         <Button android:id="@+id/btnPickReminderTime" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="20:00" android:textColor="@color/text_primary" android:textStyle="bold" android:paddingStart="12dp" android:paddingEnd="12dp" style="?android:attr/spinnerStyle"/>
     </LinearLayout>
 
+    <TextView
+        android:id="@+id/txtReminderInfo"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="@string/reminder_info"
+        android:textColor="#757575"
+        android:paddingBottom="8dp"
+        android:visibility="gone"/>
+
     <View android:layout_width="match_parent" android:layout_height="1dp" android:background="#66888888" android:layout_marginTop="8dp" android:layout_marginBottom="16dp"/>
 
     <TextView
@@ -168,13 +177,5 @@
             android:layout_height="wrap_content"
             android:text="@string/add"/>
     </LinearLayout>
-    <TextView
-        android:id="@+id/txtReminderInfo"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="@string/reminder_info"
-        android:textColor="#757575"
-        android:paddingBottom="8dp"
-        android:visibility="gone"/>
 </LinearLayout>
 </ScrollView>

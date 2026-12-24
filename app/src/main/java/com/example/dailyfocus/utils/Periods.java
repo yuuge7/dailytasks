@@ -54,7 +54,7 @@ public final class Periods {
     /**
      * Începutul perioadei curente calculat direct din "acum".
      * Pentru repeatDays > 1 nu poate reconstitui ancora — folosit doar la
-     * inițializare sau după editarea programului task-ului.
+     * inițializare sau când ritmul nou nu are ce ancoră păstra.
      */
     public static long currentPeriodStart(Task task, long now) {
         Calendar cal = resetPointOfDay(task, now);
@@ -82,16 +82,79 @@ public final class Periods {
         }
     }
 
-    /** Următorul punct de reset după periodStart. Avansează întotdeauna cel puțin o zi. */
-    public static long nextPeriodStart(Task task, long periodStart) {
+    private static Calendar stepForward(Task task, long timestamp) {
         Calendar cal = Calendar.getInstance();
-        cal.setTimeInMillis(periodStart);
+        cal.setTimeInMillis(timestamp);
         if (task.daysOfWeekMask != 0) {
             stepToMaskDay(task, cal, 1);
         } else {
             cal.add(Calendar.DAY_OF_YEAR, Math.max(1, task.repeatDays));
         }
+        return cal;
+    }
+
+    /**
+     * Următorul punct de reset după periodStart. Avansează întotdeauna cel puțin o zi.
+     * Ora se fixează din nou la fiecare pas: dacă un reset a căzut în ora sărită la
+     * trecerea la ora de vară, următoarele nu rămân decalate.
+     */
+    public static long nextPeriodStart(Task task, long periodStart) {
+        return resetPointOfDay(task, stepForward(task, periodStart).getTimeInMillis()).getTimeInMillis();
+    }
+
+    /** Cheia (miezul nopții) zilei programate următoare. */
+    public static long nextScheduledDayKey(Task task, long dayKey) {
+        return dayKey(stepForward(task, dayKey).getTimeInMillis());
+    }
+
+    /** Punctul de reset cel mai apropiat de timestamp (corectează decalaje sub 12 ore). */
+    public static long nearestResetPoint(Task task, long timestamp) {
+        Calendar cal = resetPointOfDay(task, timestamp);
+        cal.add(Calendar.DAY_OF_YEAR, -1);
+        long best = cal.getTimeInMillis();
+        for (int i = 0; i < 2; i++) {
+            cal.add(Calendar.DAY_OF_YEAR, 1);
+            long candidate = cal.getTimeInMillis();
+            if (Math.abs(candidate - timestamp) < Math.abs(best - timestamp)) best = candidate;
+        }
+        return best;
+    }
+
+    /** Prima apariție a orei date (HH:mm) la sau după timestamp. */
+    public static long firstTimeAtOrAfter(long timestamp, int hour, int minute) {
+        Calendar cal = Calendar.getInstance();
+        cal.setTimeInMillis(timestamp);
+        cal.set(Calendar.HOUR_OF_DAY, hour);
+        cal.set(Calendar.MINUTE, minute);
+        cal.set(Calendar.SECOND, 0);
+        cal.set(Calendar.MILLISECOND, 0);
+        if (cal.getTimeInMillis() < timestamp) {
+            cal.add(Calendar.DAY_OF_YEAR, 1);
+            cal.set(Calendar.HOUR_OF_DAY, hour);
+            cal.set(Calendar.MINUTE, minute);
+        }
         return cal.getTimeInMillis();
+    }
+
+    /** Ziua dată, la ora de reset a task-ului. */
+    public static long resetPointOn(Task task, long timestamp) {
+        return resetPointOfDay(task, timestamp).getTimeInMillis();
+    }
+
+    /**
+     * Reminderul perioadei: prima apariție a orei alese după începutul ei. Cu zile alese,
+     * trebuie să cadă pe una dintre ele: la un reminder mai devreme decât resetul, prima
+     * apariție e a doua zi, când task-ul poate să nu fie programat.
+     */
+    public static long reminderTime(Task task, long periodStart) {
+        long time = firstTimeAtOrAfter(periodStart, task.reminderHour, task.reminderMinute);
+        if (task.daysOfWeekMask == 0) return time;
+
+        Calendar cal = Calendar.getInstance();
+        cal.setTimeInMillis(time);
+        if (maskHasDay(task.daysOfWeekMask, cal)) return time;
+        stepToMaskDay(task, cal, 1);
+        return firstTimeAtOrAfter(dayKey(cal.getTimeInMillis()), task.reminderHour, task.reminderMinute);
     }
 
     /** Cheia (miezul nopții) zilei programate anterioare — pentru mersul înapoi prin streak. */
@@ -129,11 +192,20 @@ public final class Periods {
         return dayKey(timestamp);
     }
 
-    /** Task-ul e programat azi? (relevant doar pentru mască de zile) */
-    public static boolean isScheduledOn(Task task, long timestamp) {
-        if (!task.isDaily || task.daysOfWeekMask == 0) return true;
-        Calendar cal = Calendar.getInstance();
-        cal.setTimeInMillis(timestamp);
-        return maskHasDay(task.daysOfWeekMask, cal);
+    /**
+     * În ziua dată începea o perioadă a task-ului? Zilele inactive (mască) și cele din
+     * interiorul unui ciclu de N zile nu sunt "ratate".
+     */
+    public static boolean isScheduledOn(Task task, long dayKey) {
+        if (!task.isDaily) return true;
+        if (task.daysOfWeekMask != 0) {
+            Calendar cal = Calendar.getInstance();
+            cal.setTimeInMillis(dayKey);
+            return maskHasDay(task.daysOfWeekMask, cal);
+        }
+        if (task.repeatDays <= 1 || task.periodStart == 0) return true;
+        long cursor = dayKey(task.periodStart);
+        while (cursor > dayKey) cursor = previousScheduledDayKey(task, cursor);
+        return cursor == dayKey;
     }
 }

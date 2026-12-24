@@ -62,6 +62,20 @@ public class Task {
     @ColumnInfo(defaultValue = "0")
     public long streakResetAt = 0;
 
+    // Doar cooldown: ultima completare a căzut într-o zi deja înregistrată în istoric,
+    // deci debifarea ei nu are voie să șteargă rândul completării anterioare.
+    @ColumnInfo(defaultValue = "0")
+    public boolean sameDayRepeat = false;
+
+    // Doar cooldown: cheia din istoric a ultimei completări. Nu se poate reface din
+    // lastCompletionTimestamp: în alt fus orar, același moment cade în altă zi.
+    @ColumnInfo(defaultValue = "0")
+    public long lastCompletionKey = 0;
+
+    // Recordul de dinaintea ultimei completări, ca debifarea să-l poată pune la loc.
+    // null = necunoscut (nimic de anulat).
+    public Integer previousBestStreak;
+
     public Task(String title, boolean isDaily, int resetHour, int resetMinute, boolean isCooldown24h) {
         this.title = title;
         this.isDaily = isDaily;
@@ -82,6 +96,7 @@ public class Task {
         this.isFrozen = false;
         this.frozenSince = 0;
         this.streakResetAt = 0;
+        this.sameDayRepeat = false;
 
         // Inițializăm lista goală ca să nu luăm eroare de NullPointerException
         this.subtasks = new ArrayList<>();

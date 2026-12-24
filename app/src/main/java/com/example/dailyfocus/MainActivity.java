@@ -17,6 +17,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -26,30 +27,35 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.util.Consumer;
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.room.InvalidationTracker;
 import com.example.dailyfocus.data.AppDatabase;
 import com.example.dailyfocus.data.BackupData;
 import com.example.dailyfocus.data.Subtask;
 import com.example.dailyfocus.data.Task;
 import com.example.dailyfocus.data.TaskRepository;
 import com.example.dailyfocus.receiver.WidgetUpdateReceiver;
-import com.example.dailyfocus.utils.Periods;
 import com.example.dailyfocus.utils.TaskHelper;
 import com.google.android.material.floatingactionbutton.FloatingActionButton;
 import com.google.gson.Gson;
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
+import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.Callable;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -58,11 +64,23 @@ public class MainActivity extends AppCompatActivity {
             R.id.chkDay4, R.id.chkDay5, R.id.chkDay6
     };
 
+    private static final int MAX_REPEAT_DAYS = 3650;
+    private static final int MAX_COOLDOWN_HOURS = 24 * 365;
+
     private AppDatabase db;
     private TaskAdapter adapter;
     private RecyclerView recyclerView;
     private ProgressBar progressBar;
     private TextView textStats;
+
+    // Bifările din notificări și resetările periodice nu trec prin onResume: fără asta
+    // lista ar arăta în continuare starea veche.
+    private final InvalidationTracker.Observer taskObserver = new InvalidationTracker.Observer("tasks") {
+        @Override
+        public void onInvalidated(@NonNull Set<String> tables) {
+            runOnUiThread(MainActivity.this::loadTasks);
+        }
+    };
 
     private final ActivityResultLauncher<String> exportLauncher = registerForActivityResult(
             new ActivityResultContracts.CreateDocument("application/json"),
@@ -86,6 +104,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        SystemBars.padContent(this);
 
         db = AppDatabase.getInstance(this);
 
@@ -119,12 +138,21 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         // Singura logică de resetare este în TaskHelper — rulată async, apoi reîncărcăm lista
-        TaskRepository.executeThen(() -> TaskHelper.checkAndResetTasks(this), this::loadTasks);
+        TaskRepository.executeThen(() -> {
+            if (TaskHelper.checkAndResetTasks(this)) TaskHelper.updateWidget(this);
+        }, this::loadTasks);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        TaskRepository.execute(() -> db.getInvalidationTracker().addObserver(taskObserver));
     }
 
     @Override
     protected void onStop() {
         super.onStop();
+        TaskRepository.execute(() -> db.getInvalidationTracker().removeObserver(taskObserver));
         TaskRepository.execute(() -> TaskRepository.maybeAutoBackup(getApplicationContext()));
     }
 
@@ -142,18 +170,15 @@ public class MainActivity extends AppCompatActivity {
     private void exportData(android.net.Uri uri) {
         TaskRepository.query(() -> {
             String json = TaskRepository.exportJson(this);
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                if (os == null) return false;
-                os.write(json.getBytes());
+            // "wt" trunchiază: altfel, peste un fișier mai lung rămâne coada celui vechi și
+            // backupul devine JSON invalid
+            try (OutputStream os = getContentResolver().openOutputStream(uri, "wt")) {
+                if (os == null) throw new IOException("No output stream for " + uri);
+                os.write(json.getBytes(StandardCharsets.UTF_8));
             }
             return true;
-        }, ok -> {
-            if (Boolean.TRUE.equals(ok)) {
-                Toast.makeText(this, R.string.export_success, Toast.LENGTH_SHORT).show();
-            } else {
-                Toast.makeText(this, R.string.export_error, Toast.LENGTH_LONG).show();
-            }
-        });
+        }, ok -> Toast.makeText(this, R.string.export_success, Toast.LENGTH_SHORT).show(),
+                () -> Toast.makeText(this, R.string.export_error, Toast.LENGTH_LONG).show());
     }
 
     private void showImportSourceDialog() {
@@ -165,7 +190,8 @@ public class MainActivity extends AppCompatActivity {
                 .setTitle(R.string.import_title)
                 .setItems(options, (dialog, which) -> {
                     if (which == 0) {
-                        importLauncher.launch(new String[]{"application/json", "application/octet-stream"});
+                        importLauncher.launch(new String[]{
+                                "application/json", "application/octet-stream", "text/plain"});
                     } else {
                         showAutoBackupPicker();
                     }
@@ -176,6 +202,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void showAutoBackupPicker() {
         TaskRepository.query(() -> TaskRepository.listAutoBackups(this), files -> {
+            if (isFinishing() || isDestroyed()) return;
             if (files == null || files.length == 0) {
                 Toast.makeText(this, R.string.no_auto_backups, Toast.LENGTH_SHORT).show();
                 return;
@@ -194,50 +221,45 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void importFromUri(android.net.Uri uri) {
-        TaskRepository.query(() -> {
-            StringBuilder sb = new StringBuilder();
-            try (InputStream is = getContentResolver().openInputStream(uri)) {
-                if (is == null) return null;
-                BufferedReader reader = new BufferedReader(new InputStreamReader(is));
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line);
-            }
-            return new Gson().fromJson(sb.toString(), BackupData.class);
-        }, this::confirmAndImport);
+        readAndImport(() -> getContentResolver().openInputStream(uri));
     }
 
     private void importFromFile(File file) {
+        readAndImport(() -> new FileInputStream(file));
+    }
+
+    private void readAndImport(Callable<InputStream> source) {
         TaskRepository.query(() -> {
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
-                String line;
-                while ((line = reader.readLine()) != null) sb.append(line);
+            try (InputStream is = source.call()) {
+                if (is == null) throw new IOException("Backup file is not readable");
+                BackupData backup = new Gson().fromJson(
+                        new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8)), BackupData.class);
+                // Verificăm ÎNAINTE de confirmare: orice JSON se parsează, dar unul fără
+                // task-uri ar goli aplicația
+                if (!TaskRepository.isValidBackup(backup)) throw new IOException("Not a DailyFocus backup");
+                return backup;
             }
-            return new Gson().fromJson(sb.toString(), BackupData.class);
-        }, this::confirmAndImport);
+        }, this::confirmAndImport, this::showImportError);
+    }
+
+    private void showImportError() {
+        Toast.makeText(this, R.string.import_error, Toast.LENGTH_LONG).show();
     }
 
     private void confirmAndImport(BackupData backup) {
-        if (backup == null) {
-            Toast.makeText(this, R.string.import_error, Toast.LENGTH_LONG).show();
-            return;
-        }
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this)
                 .setTitle(R.string.import_title)
                 .setMessage(R.string.import_message)
                 .setPositiveButton(R.string.import_confirm, (dialog, which) ->
-                        TaskRepository.executeThen(() -> {
-                            TaskRepository.importBackup(this, backup);
-                            // Reconstruim streak-urile din istoric — repară bug-ul
-                            // "streak de 1 zi după restore"
-                            TaskHelper.recomputeAllFromHistory(this);
-                            TaskHelper.checkAndResetTasks(this);
-                            TaskHelper.rescheduleAllReminders(this);
-                        }, () -> {
+                        TaskRepository.query(() -> {
+                            TaskHelper.restoreBackup(this, backup);
+                            return true;
+                        }, ok -> {
                             loadTasks();
                             TaskHelper.updateWidget(this);
                             Toast.makeText(this, R.string.import_success, Toast.LENGTH_SHORT).show();
-                        }))
+                        }, this::showImportError))
                 .setNegativeButton(R.string.cancel, null)
                 .show();
     }
@@ -245,6 +267,7 @@ public class MainActivity extends AppCompatActivity {
     // --- LISTA DE TASK-URI ---
 
     private void loadTasks() {
+        if (isDestroyed()) return;
         TaskRepository.query(() -> db.taskDao().getAllTasks(), tasks -> {
             if (adapter == null) {
                 adapter = new TaskAdapter(tasks, new TaskAdapter.OnItemClickListener() {
@@ -262,7 +285,8 @@ public class MainActivity extends AppCompatActivity {
                     public void onInfoClick(Task task) {
                         List<String> options = new ArrayList<>();
                         options.add(getString(R.string.edit_task));
-                        options.add(getString(R.string.view_history));
+                        // Istoricul există doar pentru task-uri repetitive
+                        if (task.isDaily || task.isCooldown24h) options.add(getString(R.string.view_history));
                         // Îngheţul are sens doar pentru serii care se pot rupe
                         if (task.isDaily) {
                             options.add(getString(task.isFrozen
@@ -271,9 +295,10 @@ public class MainActivity extends AppCompatActivity {
                         new AlertDialog.Builder(MainActivity.this)
                                 .setTitle(task.title)
                                 .setItems(options.toArray(new String[0]), (dialog, which) -> {
-                                    if (which == 0) {
+                                    String option = options.get(which);
+                                    if (option.equals(getString(R.string.edit_task))) {
                                         showEditTaskDialog(task);
-                                    } else if (which == 1) {
+                                    } else if (option.equals(getString(R.string.view_history))) {
                                         Intent intent = new Intent(MainActivity.this, TaskDetailsActivity.class);
                                         intent.putExtra("TASK_ID", task.id);
                                         startActivity(intent);
@@ -319,6 +344,8 @@ public class MainActivity extends AppCompatActivity {
                         .setMessage(R.string.check_all_message)
                         .setPositiveButton(R.string.check_all_confirm, (dialog, which) -> toggleAndReload(task))
                         .setNegativeButton(R.string.no, (dialog, which) -> loadTasks())
+                        // Fără asta, după swipe + Înapoi rândul rămâne tras în afara ecranului
+                        .setOnCancelListener(dialog -> loadTasks())
                         .show();
                 return;
             }
@@ -361,11 +388,7 @@ public class MainActivity extends AppCompatActivity {
                 .setTitle(R.string.delete_title)
                 .setMessage(getString(R.string.delete_message, task.title))
                 .setPositiveButton(R.string.delete_confirm, (dialog, which) ->
-                        TaskRepository.executeThen(() -> {
-                            task.hasReminder = false;
-                            TaskHelper.scheduleTaskNotification(this, task); // anulează alarma
-                            db.taskDao().delete(task);
-                        }, () -> {
+                        TaskRepository.executeThen(() -> TaskHelper.deleteTask(this, task), () -> {
                             loadTasks();
                             TaskHelper.updateWidget(this);
                         }))
@@ -433,6 +456,7 @@ public class MainActivity extends AppCompatActivity {
 
             TextView btnDelete = new TextView(context);
             btnDelete.setText("❌");
+            btnDelete.setContentDescription(getString(R.string.delete_subtask, subtask.title));
             btnDelete.setPadding(16, 0, 16, 0);
             btnDelete.setOnClickListener(v -> {
                 list.remove(index);
@@ -449,44 +473,15 @@ public class MainActivity extends AppCompatActivity {
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         builder.setTitle(task.title);
 
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout container = new SubtaskChecklist(this, task, saved -> { }).view;
         container.setPadding(48, 24, 48, 24);
 
-        for (Subtask sub : task.subtasks) {
-            CheckBox cb = new CheckBox(this);
-            cb.setText(sub.title);
-            cb.setChecked(sub.isCompleted);
-            cb.setTextSize(16);
-            cb.setPadding(0, 16, 0, 16);
-
-            cb.setOnCheckedChangeListener((btn, isChecked) -> {
-                sub.isCompleted = isChecked;
-
-                boolean allDone = true;
-                for (Subtask s : task.subtasks) {
-                    if (!s.isCompleted) allDone = false;
-                }
-                boolean shouldToggle = (allDone && !task.isCompleted) || (!allDone && task.isCompleted);
-
-                TaskRepository.executeThen(() -> {
-                    if (shouldToggle) {
-                        TaskHelper.toggleTask(this, task);
-                    } else {
-                        db.taskDao().update(task);
-                    }
-                }, () -> {
-                    if (shouldToggle) {
-                        loadTasks();
-                        TaskHelper.updateWidget(this);
-                    }
-                });
-            });
-            container.addView(cb);
-        }
-
-        builder.setView(container);
-        builder.setPositiveButton(R.string.done, (dialog, which) -> {
+        ScrollView scrollView = new ScrollView(this);
+        scrollView.addView(container);
+        builder.setView(scrollView);
+        builder.setPositiveButton(R.string.done, null);
+        // Și la Înapoi / atingere în afară, nu doar la "Gata"
+        builder.setOnDismissListener(dialog -> {
             loadTasks();
             TaskHelper.updateWidget(this);
         });
@@ -494,6 +489,38 @@ public class MainActivity extends AppCompatActivity {
     }
 
     // --- ADĂUGARE / EDITARE ---
+
+    /** Număr pozitiv dintr-un câmp numeric; gol = valoarea implicită, prea mare = maximul. */
+    private static int readPositive(EditText field, int defaultValue, int max) {
+        String text = field.getText().toString().trim();
+        if (text.isEmpty()) return defaultValue;
+        try {
+            return (int) Math.max(1, Math.min(max, Long.parseLong(text)));
+        } catch (NumberFormatException e) {
+            return max;
+        }
+    }
+
+    /**
+     * Afișează dialogul fără să-l închidă când titlul lipsește: butonul standard ar fi
+     * aruncat în tăcere tot ce s-a completat.
+     */
+    private void showTaskDialog(AlertDialog.Builder builder, int positiveText, EditText inputTitle,
+                                Consumer<String> onSave) {
+        AlertDialog dialog = builder.setPositiveButton(positiveText, null)
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String title = inputTitle.getText().toString().trim();
+            if (title.isEmpty()) {
+                inputTitle.setError(getString(R.string.task_name_required));
+                inputTitle.requestFocus();
+                return;
+            }
+            onSave.accept(title);
+            dialog.dismiss();
+        });
+    }
 
     private int readWeekdayMask(View view) {
         int mask = 0;
@@ -584,43 +611,30 @@ public class MainActivity extends AppCompatActivity {
             resetHour[0] = h;
             resetMinute[0] = m;
             btnPickResetTime.setText(String.format(Locale.US, "%02d:%02d", h, m));
-        }, 0, 0, true).show());
+        }, resetHour[0], resetMinute[0], true).show());
 
         btnPickReminderTime.setOnClickListener(v -> new TimePickerDialog(this, (tv, h, m) -> {
             reminderHour[0] = h;
             reminderMinute[0] = m;
             btnPickReminderTime.setText(String.format(Locale.US, "%02d:%02d", h, m));
-        }, 20, 0, true).show());
+        }, reminderHour[0], reminderMinute[0], true).show());
 
         builder.setView(view);
-        builder.setPositiveButton(R.string.add, (dialog, which) -> {
-            String title = inputTitle.getText().toString().trim();
-            if (title.isEmpty()) return;
-
+        showTaskDialog(builder, R.string.add, inputTitle, title -> {
             boolean isDaily = radioDaily.isChecked();
             boolean isCooldown = radioCooldown.isChecked();
 
             Task newTask = new Task(title, isDaily, isDaily ? resetHour[0] : 0, isDaily ? resetMinute[0] : 0, isCooldown);
             if (isDaily) {
                 newTask.daysOfWeekMask = readWeekdayMask(view);
-                try {
-                    newTask.repeatDays = Integer.parseInt(editRepeatDays.getText().toString());
-                } catch (NumberFormatException e) {
-                    newTask.repeatDays = 1;
-                }
-                if (newTask.repeatDays < 1) newTask.repeatDays = 1;
+                newTask.repeatDays = readPositive(editRepeatDays, 1, MAX_REPEAT_DAYS);
                 // Zilele specifice au prioritate față de "la N zile"
                 if (newTask.daysOfWeekMask != 0) newTask.repeatDays = 1;
             }
-            newTask.orderIndex = adapter != null ? adapter.getItemCount() : 0;
             newTask.subtasks = tempSubtasks;
 
             if (isCooldown) {
-                try {
-                    newTask.cooldownHours = Integer.parseInt(editCooldownHours.getText().toString());
-                } catch (NumberFormatException e) {
-                    newTask.cooldownHours = 24;
-                }
+                newTask.cooldownHours = readPositive(editCooldownHours, 24, MAX_COOLDOWN_HOURS);
             }
 
             if (switchReminder.isChecked()) {
@@ -631,16 +645,11 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
 
-            TaskRepository.executeThen(() -> {
-                Periods.ensurePeriodStart(newTask, System.currentTimeMillis());
-                newTask.id = (int) db.taskDao().insert(newTask);
-                TaskHelper.scheduleTaskNotification(this, newTask);
-            }, () -> {
+            TaskRepository.executeThen(() -> TaskHelper.createTask(this, newTask), () -> {
                 loadTasks();
                 TaskHelper.updateWidget(this);
             });
         });
-        builder.setNegativeButton(R.string.cancel, null).show();
     }
 
     private void showEditTaskDialog(Task task) {
@@ -739,81 +748,45 @@ public class MainActivity extends AppCompatActivity {
             newResetHour[0] = h;
             newResetMinute[0] = m;
             btnPickResetTime.setText(String.format(Locale.US, "%02d:%02d", h, m));
-        }, task.resetHour, task.resetMinute, true).show());
+        }, newResetHour[0], newResetMinute[0], true).show());
 
         btnPickReminderTime.setOnClickListener(v -> new TimePickerDialog(this, (tv, h, m) -> {
             newReminderHour[0] = h;
             newReminderMinute[0] = m;
             btnPickReminderTime.setText(String.format(Locale.US, "%02d:%02d", h, m));
-        }, task.reminderHour, task.reminderMinute, true).show());
+        }, newReminderHour[0], newReminderMinute[0], true).show());
 
         builder.setView(view);
-        builder.setPositiveButton(R.string.save, (dialog, which) -> {
-            String newTitle = inputTitle.getText().toString().trim();
-            if (newTitle.isEmpty()) return;
+        showTaskDialog(builder, R.string.save, inputTitle, title -> {
+            // Obiect separat: starea reală (bifă, serie) o ia TaskHelper din DB la salvare
+            Task edited = new Task(title, radioDaily.isChecked(),
+                    task.resetHour, task.resetMinute, radioCooldown.isChecked());
+            edited.id = task.id;
+            edited.subtasks = tempSubtasks;
+            edited.repeatDays = task.repeatDays;
+            edited.daysOfWeekMask = task.daysOfWeekMask;
+            edited.cooldownHours = task.cooldownHours;
 
-            boolean wasDaily = task.isDaily;
-            boolean wasCooldown = task.isCooldown24h;
-            boolean scheduleChanged;
-
-            task.title = newTitle;
-            task.isDaily = radioDaily.isChecked();
-            task.isCooldown24h = radioCooldown.isChecked();
-            task.subtasks = tempSubtasks;
-
-            int oldResetHour = task.resetHour;
-            int oldResetMinute = task.resetMinute;
-            int oldRepeatDays = task.repeatDays;
-            int oldMask = task.daysOfWeekMask;
-
-            if (task.isDaily) {
-                task.daysOfWeekMask = readWeekdayMask(view);
-                try {
-                    task.repeatDays = Integer.parseInt(editRepeatDays.getText().toString());
-                } catch (NumberFormatException e) {
-                    task.repeatDays = 1;
-                }
-                if (task.repeatDays < 1) task.repeatDays = 1;
-                if (task.daysOfWeekMask != 0) task.repeatDays = 1;
-                task.resetHour = newResetHour[0];
-                task.resetMinute = newResetMinute[0];
+            if (edited.isDaily) {
+                edited.daysOfWeekMask = readWeekdayMask(view);
+                // Zilele specifice au prioritate față de "la N zile"
+                edited.repeatDays = edited.daysOfWeekMask != 0
+                        ? 1 : readPositive(editRepeatDays, 1, MAX_REPEAT_DAYS);
+                edited.resetHour = newResetHour[0];
+                edited.resetMinute = newResetMinute[0];
             }
-            if (task.isCooldown24h) {
-                try {
-                    task.cooldownHours = Integer.parseInt(editCooldownHours.getText().toString());
-                } catch (NumberFormatException e) {
-                    task.cooldownHours = 24;
-                }
+            if (edited.isCooldown24h) {
+                edited.cooldownHours = readPositive(editCooldownHours, 24, MAX_COOLDOWN_HOURS);
             }
 
-            scheduleChanged = wasDaily != task.isDaily || wasCooldown != task.isCooldown24h
-                    || oldResetHour != task.resetHour || oldResetMinute != task.resetMinute
-                    || oldRepeatDays != task.repeatDays || oldMask != task.daysOfWeekMask;
+            edited.hasReminder = switchReminder.isChecked();
+            edited.reminderHour = newReminderHour[0];
+            edited.reminderMinute = newReminderMinute[0];
 
-            task.hasReminder = switchReminder.isChecked();
-            if (task.hasReminder && !task.isCooldown24h) {
-                task.reminderHour = newReminderHour[0];
-                task.reminderMinute = newReminderMinute[0];
-            }
-
-            boolean reanchor = scheduleChanged;
-            TaskRepository.executeThen(() -> {
-                if (reanchor && task.isDaily) {
-                    // Programul s-a schimbat — reancorăm perioada la momentul curent
-                    task.periodStart = Periods.currentPeriodStart(task, System.currentTimeMillis());
-                }
-                db.taskDao().update(task);
-                if (reanchor) {
-                    // Istoricul a fost scris pe vechiul ritm: recalculăm seria acum, ca
-                    // valoarea afișată să corespundă noului program de la bun început.
-                    TaskHelper.refreshStreakFromHistory(this, task);
-                }
-                TaskHelper.scheduleTaskNotification(this, task);
-            }, () -> {
+            TaskRepository.executeThen(() -> TaskHelper.editTask(this, edited), () -> {
                 loadTasks();
                 TaskHelper.updateWidget(this);
             });
         });
-        builder.setNegativeButton(R.string.cancel, null).show();
     }
 }

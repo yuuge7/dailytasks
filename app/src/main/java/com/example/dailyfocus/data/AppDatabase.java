@@ -8,7 +8,7 @@ import androidx.room.TypeConverters;
 import androidx.room.migration.Migration;
 import androidx.sqlite.db.SupportSQLiteDatabase;
 
-@Database(entities = {Task.class, TaskHistory.class, StreakFreeze.class}, version = 8, exportSchema = false)
+@Database(entities = {Task.class, TaskHistory.class, StreakFreeze.class}, version = 9, exportSchema = false)
 @TypeConverters({Converters.class}) // SPUNEM BAZEI DE DATE SĂ FOLOSEASCĂ CONVERTORUL
 public abstract class AppDatabase extends RoomDatabase {
 
@@ -33,7 +33,9 @@ public abstract class AppDatabase extends RoomDatabase {
     static final Migration MIGRATION_3_4 = new Migration(3, 4) {
         @Override
         public void migrate(SupportSQLiteDatabase database) {
-            database.execSQL("ALTER TABLE tasks ADD COLUMN subtasks TEXT NOT NULL DEFAULT '[]'");
+            // Fără NOT NULL: entitatea declară coloana nullable, iar Room respinge migrarea
+            // (și aplicația crapă la pornire) dacă schema diferă.
+            database.execSQL("ALTER TABLE tasks ADD COLUMN subtasks TEXT DEFAULT '[]'");
         }
     };
 
@@ -86,11 +88,26 @@ public abstract class AppDatabase extends RoomDatabase {
         }
     };
 
+    // MIGRAREA 8 -> 9 (a doua completare cooldown din aceeași zi, anularea recordului)
+    static final Migration MIGRATION_8_9 = new Migration(8, 9) {
+        @Override
+        public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE tasks ADD COLUMN sameDayRepeat INTEGER NOT NULL DEFAULT 0");
+            database.execSQL("ALTER TABLE tasks ADD COLUMN lastCompletionKey INTEGER NOT NULL DEFAULT 0");
+            database.execSQL("ALTER TABLE tasks ADD COLUMN previousBestStreak INTEGER");
+        }
+    };
+
+    static final Migration[] ALL_MIGRATIONS = {
+            MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5,
+            MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9
+    };
+
     public static synchronized AppDatabase getInstance(Context context) {
         if (instance == null) {
             instance = Room.databaseBuilder(context.getApplicationContext(),
                             AppDatabase.class, "daily_focus_db")
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                    .addMigrations(ALL_MIGRATIONS)
                     .build();
         }
         return instance;
